@@ -10,7 +10,9 @@ use std::sync::atomic::AtomicU64;
 use anyhow::{Context, Result, bail};
 use larp_pe::{ImageInfo, ImportSymbol};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
@@ -92,6 +94,54 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     );
     crate::threads::mapped(&loaded);
     Ok(loaded)
+}
+
+/// Loads any `*.asi` and `*.ipe` plugin DLLs found in `dir` (sorted by name)
+/// into the current process, unless `LARP_PLUGINS=0` (or `VICTORY_PLUGINS=0`).
+pub fn load_plugins(dir: &Path) {
+    if std::env::var_os("LARP_PLUGINS").is_some_and(|v| v == "0")
+        || std::env::var_os("VICTORY_PLUGINS").is_some_and(|v| v == "0")
+    {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut plugins: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("asi") || ext.eq_ignore_ascii_case("ipe")
+                    })
+        })
+        .collect();
+    plugins.sort();
+    for path in plugins {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is a null-terminated UTF-16 path to an existing DLL;
+        // `LoadLibraryExW` runs its `DllMain` before returning, and we keep
+        // the returned module loaded for the process lifetime.
+        let handle = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_WITH_ALTERED_SEARCH_PATH,
+            )
+        };
+        if handle.is_null() {
+            tracing::warn!(
+                plugin = %path.display(),
+                error = %std::io::Error::last_os_error(),
+                "failed to load ASI/IPE plugin"
+            );
+        } else {
+            tracing::info!(plugin = %path.display(), "loaded ASI/IPE plugin");
+        }
+    }
 }
 
 /// Maps the DLLs the title ships in `title_dir` that `main` imports,
@@ -472,10 +522,14 @@ impl LoadedImage {
     ///
     /// # Safety
     /// Runs title code. Imports of the image and of `dlls` must be bound.
+    /// If `plugin_dir` is `Some`, `*.asi` and `*.ipe` plugins in that folder
+    /// are loaded on the main thread after DLL/TLS attach and before the
+    /// title's entry point runs.
     pub unsafe fn spawn_main(
         self: Arc<Self>,
         dlls: Vec<(String, LoadedImage)>,
         on_start: fn(),
+        plugin_dir: Option<PathBuf>,
     ) -> Result<std::thread::JoinHandle<Result<u32>>> {
         if self.info.entry_rva == 0 {
             bail!("image has no entry point");
@@ -497,6 +551,9 @@ impl LoadedImage {
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
                 crate::threads::attached(self.base());
+                if let Some(dir) = &plugin_dir {
+                    load_plugins(dir);
+                }
                 type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.
                 let entry: Entry =
