@@ -325,6 +325,9 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    /// [`raw_half_loads`] for this program: 0 unless it is compute code that writes UAVs, waits
+    /// at group barriers and reads 16-bit halves through typed views (the face rig).
+    raw_half_loads: u8,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -640,6 +643,23 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     branch_regions(st, false)
 }
+
+
+/// `LARP_RAW_HALF_LOADS`: how compute programs that write UAVs, wait at group barriers and read
+/// 16-bit halves through typed UAVs (`_d16`, the face rig's register file in `R16_UINT` views)
+/// read them. 0 (unset, `0`): typed loads as before. 1 (`1`, `raw`): the same bytes also loaded
+/// through a raw handle of the slot, taken where the raw view's size says it holds those
+/// elements (else the typed result): RADV returns stale values for such typed loads after a
+/// barrier (larp issue 110; cool_fox `VICTORY_RAW_TYPED_LOADS`, VIctory-xmem `raw_typed_loads`).
+/// 2 (`coherent`): typed UAV handles of those programs marked globally coherent instead.
+pub fn raw_half_loads() -> u8 {
+    match std::env::var("LARP_RAW_HALF_LOADS").ok().as_deref().map(str::trim) {
+        Some("1" | "raw") => 1,
+        Some("2" | "coherent") => 2,
+        _ => 0,
+    }
+}
+
 
 /// [`lane_regions`]; with `every`, of every branch (a wave-wide or uniform one too).
 pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize, Vec<bool>)>> {
@@ -2453,6 +2473,15 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        let raw_half_loads = if x.native.stage == HwStage::Cs
+            && writes_uavs
+            && insts().any(|i| i.name() == "s_barrier")
+            && insts().any(|i| i.name().starts_with("buffer_load_format_d16_"))
+        {
+            raw_half_loads()
+        } else {
+            0
+        };
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -2766,6 +2795,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            raw_half_loads,
             src0: None,
             console_lanes,
             split_lds,
@@ -13808,7 +13838,8 @@ impl<'a> Lower<'a> {
                     // Four unsigned integers.
                     self.half_views.insert(place);
                     self.half_accesses += 1;
-                    args.push(self.handle(site, src, false, (10 | u, 0x405))?);
+                    let gc = if self.raw_half_loads == 2 { 0x4000 } else { 0 };
+                    args.push(self.handle(site, src, false, (10 | u | gc, 0x405))?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     args.extend(vals);
                     (69, "bufferStore.i32")
@@ -13855,6 +13886,9 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // `LARP_RAW_HALF_LOADS=raw`: the d16 load's bytes read raw as well (`raw_half_loads`),
+        // with whether to take them.
+        let mut raw: Option<(V, Vec<V>)> = None;
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -13863,11 +13897,15 @@ impl<'a> Lower<'a> {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
             let index = index.unwrap_or(self.s.m.i32(0));
+            let gc = if uav && halves && self.raw_half_loads == 2 { 0x4000 } else { 0 };
+            if uav && halves && d16 && self.raw_half_loads == 1 && matches!(count, 1 | 2 | 4) {
+                raw = Some(self.raw_half_load(site, src, index, count)?);
+            }
             if let Some(place) = half {
                 // Unsigned integers.
                 self.half_views.insert(place);
                 self.half_accesses += 1;
-                let h = self.handle(site, src, false, (10 | u, 0x405))?;
+                let h = self.handle(site, src, false, (10 | u | gc, 0x405))?;
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
@@ -13938,7 +13976,11 @@ impl<'a> Lower<'a> {
                         None => h,
                     });
                 }
-                self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
+                let mut x = x.expect("a channel");
+                if let Some((taken, ws)) = &raw {
+                    x = self.s.m.select(c, *taken, ws[k as usize], x);
+                }
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
@@ -13949,6 +13991,49 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// `LARP_RAW_HALF_LOADS=raw` ([`raw_half_loads`]): the `count` (1, 2 or 4) 16-bit channels of
+    /// element `index` of the typed UAV `src` read through a raw handle of the same slot, packed
+    /// two a dword as a d16 load leaves them, and whether to take them: where the raw view's
+    /// bytes are its typed elements of `2 * count` bytes each (a view of that layout the host's
+    /// driver also shows raw; any other reads its typed result).
+    fn raw_half_load(&mut self, site: Site, src: &Source, index: V, count: u32) -> Result<(V, Vec<V>), Why> {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let typed_h = self.handle(site, src, false, (10 | 0x1000, 0x405))?;
+        let raw_h = self.handle(site, src, false, (11 | 0x1000, 0))?;
+        let elements = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[typed_h, iu]);
+        let elements = self.s.m.extract(c, elements, 0);
+        let bytes = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[raw_h, iu]);
+        let bytes = self.s.m.extract(c, bytes, 0);
+        let size = self.s.m.i32(2 * count);
+        let want = self.s.m.bin(c, Bin::Mul, elements, size);
+        let zero = self.s.m.i32(0);
+        let some = self.s.m.cmp(c, pred::NE, elements, zero);
+        let same = self.s.m.cmp(c, pred::EQ, bytes, want);
+        let taken = self.s.m.bin(c, Bin::And, some, same);
+        let byte = self.s.m.bin(c, Bin::Mul, index, size);
+        let k3 = self.s.m.i32(3);
+        let within = self.s.m.bin(c, Bin::And, byte, k3);
+        let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
+        let dwords = count.div_ceil(2);
+        let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
+        let l = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[raw_h, aligned, iu, mask, align]);
+        let mut ws = Vec::new();
+        for d in 0..dwords {
+            let f = self.s.m.extract(c, l, d);
+            ws.push(self.as_int(f));
+        }
+        if count == 1 {
+            let sh = self.s.m.bin(c, Bin::Shl, within, k3);
+            let x = self.s.m.bin(c, Bin::LShr, ws[0], sh);
+            let low = self.s.m.i32(0xFFFF);
+            ws[0] = self.s.m.bin(c, Bin::And, x, low);
+        }
+        Ok((taken, ws))
     }
 
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
