@@ -727,7 +727,7 @@ pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 /// elements (else the typed result): RADV returns stale values for such typed loads after a
 /// barrier (larp issue 110; cool_fox `VICTORY_RAW_TYPED_LOADS`, VIctory-xmem `raw_typed_loads`).
 /// 2 (`coherent`): typed UAV handles of those programs marked globally coherent instead.
-pub fn raw_half_loads() -> u8 {
+pub fn raw_half_loads_fn() -> u8 {
     match std::env::var("LARP_RAW_HALF_LOADS").ok().as_deref().map(str::trim) {
         Some("1" | "raw") => 1,
         Some("2" | "coherent") => 2,
@@ -3017,7 +3017,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
-            raw_half_loads,
+            raw_half_loads: raw_half_loads_fn(),
             src0: None,
             console_lanes,
             split_lds,
